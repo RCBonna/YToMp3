@@ -6,8 +6,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from app import __version__
 from app.config import AppConfig, append_history, clear_history, load_config, load_history, save_config
 from app.deps import check_dependencies
+from app.downloader import _parse_ffmpeg_speed, _parse_out_time_us
 from app.probe import _compute_estimates, _friendly_error
 from app.utils import (
     format_bytes,
@@ -111,6 +113,99 @@ class TestProbeAndDeps(unittest.TestCase):
         self.assertTrue(status.yt_dlp_ok, "yt-dlp should be detected")
         self.assertTrue(status.ffmpeg_ok, "ffmpeg should be auto-detected from WinGet")
         self.assertTrue(status.node_ok, "node should be auto-detected from fnm/PATH")
+
+    def test_ffmpeg_progress_parsers(self) -> None:
+        self.assertAlmostEqual(_parse_ffmpeg_speed("42.3x"), 42.3)
+        self.assertIsNone(_parse_ffmpeg_speed("N/A"))
+        self.assertAlmostEqual(_parse_out_time_us("15000000"), 15.0)
+        self.assertIsNone(_parse_out_time_us("N/A"))
+
+    def test_version_timestamp_format(self) -> None:
+        import re
+
+        self.assertRegex(__version__, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
+
+class TestQueuePersistence(unittest.TestCase):
+    def _mgr(self, events):
+        from app.queue_manager import QueueManager
+
+        cfg = AppConfig().normalized()
+        return QueueManager(get_config=lambda: cfg, get_deps=lambda: None, on_event=lambda k, j: events.append((k, j.status)))
+
+    def test_save_and_restore_marks_unfinished_as_interrupted(self) -> None:
+        from app.config import load_queue, save_queue
+        from app.queue_manager import INTERRUPTED, QueueJob
+
+        events: list = []
+        mgr = self._mgr(events)
+        # Inject jobs directly (no network)
+        for jid, status in (("a1", "done"), ("b2", "downloading"), ("c3", "queued"), ("d4", "error")):
+            job = QueueJob(job_id=jid, url=f"https://youtu.be/{jid}", title=jid, quality="medium", status=status,
+                           subfolder="Minha Playlist", file_prefix="01 - ")
+            mgr._jobs[jid] = job
+            mgr._order.append(jid)
+        with tempfile.TemporaryDirectory() as tmp:
+            qp = Path(tmp) / "queue.json"
+            save_queue(mgr.to_records(), qp)
+            records = load_queue(qp)
+        mgr.shutdown()
+
+        self.assertEqual([r["status"] for r in records], ["done", INTERRUPTED, INTERRUPTED, "error"])
+        mgr2 = self._mgr([])
+        interrupted = mgr2.restore(records)
+        self.assertEqual(interrupted, 2)
+        jobs = mgr2.list_jobs()
+        self.assertEqual([j.job_id for j in jobs], ["a1", "b2", "c3", "d4"])
+        self.assertEqual(jobs[0].percent, 100.0)
+        self.assertEqual(jobs[1].subfolder, "Minha Playlist")
+        self.assertEqual(jobs[1].file_prefix, "01 - ")
+        mgr2.clear_finished()
+        self.assertEqual([j.job_id for j in mgr2.list_jobs()], ["b2", "c3"])
+        mgr2.remove("b2")
+        self.assertEqual([j.job_id for j in mgr2.list_jobs()], ["c3"])
+        mgr2.shutdown()
+
+    def test_stale_run_token_is_ignored(self) -> None:
+        from app.queue_manager import QueueJob
+
+        mgr = self._mgr([])
+        job = QueueJob(job_id="x", url="https://youtu.be/x", title="x", quality="medium", status="queued")
+        job.run_token = 2
+        mgr._run_job(job, token=1)  # stale: must return without touching the job
+        self.assertEqual(job.status, "queued")
+        mgr.shutdown()
+
+
+class TestAudioPlayer(unittest.TestCase):
+    def test_find_sibling_tool_finds_ffplay_and_ffprobe(self) -> None:
+        from app.player import find_sibling_tool
+
+        deps = check_dependencies()
+        ffplay = find_sibling_tool(deps.ffmpeg_path, "ffplay")
+        ffprobe = find_sibling_tool(deps.ffmpeg_path, "ffprobe")
+        self.assertTrue(ffplay and Path(ffplay).is_file(), "ffplay should sit beside ffmpeg")
+        self.assertTrue(ffprobe and Path(ffprobe).is_file(), "ffprobe should sit beside ffmpeg")
+        self.assertEqual(find_sibling_tool("", "ffplay"), "")
+
+    def test_switch_track_stops_previous_process(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from app.player import AudioPlayer
+
+        player = AudioPlayer(ffplay_path="ffplay.exe", ffprobe_path="")
+        p1, p2 = MagicMock(), MagicMock()
+        p1.poll.return_value = None
+        p2.poll.return_value = None
+
+        with patch("app.player.subprocess.Popen", side_effect=[p1, p2]):
+            player.play(Path("track1.mp3"), title="Track 1")
+            self.assertEqual(player.title, "Track 1")
+            player.play(Path("track2.mp3"), title="Track 2")
+            p1.terminate.assert_called_once()
+            self.assertEqual(player.title, "Track 2")
+            player.stop()
+            p2.terminate.assert_called_once()
+            self.assertFalse(player.is_loaded)
 
 
 if __name__ == "__main__":

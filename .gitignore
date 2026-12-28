@@ -12,6 +12,7 @@ build/
 # Runtime / user-specific files
 config.json
 history.json
+queue.json
 logs/
 .tmp_downloads/
 *.log

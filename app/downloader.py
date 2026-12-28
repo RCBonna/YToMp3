@@ -1,8 +1,9 @@
-"""High-speed audio downloader and MP3 converter using yt-dlp Python API."""
+"""High-speed audio downloader and MP3 converter using yt-dlp Python API + live FFmpeg progress."""
 
 from __future__ import annotations
 
 import shutil
+import subprocess
 import threading
 import time
 import uuid
@@ -15,13 +16,13 @@ import yt_dlp
 from .config import AppConfig
 from .logger import get_logger
 from .probe import _friendly_error
-from .utils import move_file_safely, sanitize_filename
+from .utils import format_duration, move_file_safely, sanitize_filename
 
 log = get_logger("downloader")
 
 
 class DownloadCancelled(Exception):
-    """Raised inside yt-dlp hooks when the user cancels a job."""
+    """Raised inside yt-dlp hooks or FFmpeg loop when the user cancels a job."""
 
 
 @dataclass
@@ -53,35 +54,17 @@ class DownloadResult:
     error_message: str = ""
 
 
-def _mp3_quality_args(quality: str) -> tuple[str, list[str]]:
-    """Map user-friendly quality preset to yt-dlp FFmpegExtractAudio quality + extra args."""
+def _mp3_quality_args(quality: str) -> list[str]:
+    """Map user-friendly quality preset to FFmpeg libmp3lame flags."""
     if quality == "low":
-        return "7", ["-q:a", "7"]
+        return ["-q:a", "7"]
     if quality == "medium":
-        return "4", ["-q:a", "4"]
+        return ["-q:a", "4"]
     if quality == "high":
-        return "2", ["-q:a", "2"]
+        return ["-q:a", "2"]
     if quality == "best":
-        return "320K", ["-b:a", "320k"]
-    return "4", ["-q:a", "4"]
-
-
-def _build_postprocessors(cfg: AppConfig, quality: str) -> list[dict[str, Any]]:
-    pps: list[dict[str, Any]] = []
-    if quality != "original":
-        preferred_q, _ = _mp3_quality_args(quality)
-        pps.append(
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": preferred_q,
-            }
-        )
-    if cfg.embed_metadata:
-        pps.append({"key": "FFmpegMetadata", "add_metadata": True})
-    if cfg.embed_thumbnail and quality != "original":
-        pps.append({"key": "EmbedThumbnail"})
-    return pps
+        return ["-b:a", "320k"]
+    return ["-q:a", "4"]
 
 
 def _find_final_file(work_dir: Path, quality: str) -> Path | None:
@@ -103,6 +86,41 @@ def _find_final_file(work_dir: Path, quality: str) -> Path | None:
     return files[0]
 
 
+def _find_thumbnail_file(work_dir: Path) -> Path | None:
+    """Locate a downloaded thumbnail image if embed_thumbnail is enabled."""
+    if not work_dir.exists():
+        return None
+    for ext in (".jpg", ".jpeg", ".png", ".webp"):
+        matches = list(work_dir.glob(f"*{ext}"))
+        if matches:
+            matches.sort(key=lambda p: p.stat().st_size, reverse=True)
+            return matches[0]
+    return None
+
+
+def _parse_ffmpeg_speed(raw: str) -> float | None:
+    """Parse FFmpeg speed strings like '42.3x' into a float multiplier."""
+    text = (raw or "").strip().lower().rstrip("x").strip()
+    if not text or text == "n/a":
+        return None
+    try:
+        val = float(text)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_out_time_us(raw: str) -> float | None:
+    """Parse FFmpeg out_time_us (microseconds) into seconds."""
+    text = (raw or "").strip()
+    if not text or text == "N/A":
+        return None
+    try:
+        return max(0.0, int(text) / 1_000_000.0)
+    except ValueError:
+        return None
+
+
 def _safe_disk_check(target_dir: Path, min_free_mb: int = 50) -> None:
     """Raise a readable error if disk space is critically low."""
     probe = target_dir if target_dir.exists() else target_dir.anchor or target_dir.parent
@@ -119,6 +137,135 @@ def _safe_disk_check(target_dir: Path, min_free_mb: int = 50) -> None:
         pass
 
 
+def _convert_to_mp3_live(
+    *,
+    ffmpeg_path: str,
+    input_file: Path,
+    output_file: Path,
+    quality: str,
+    duration_sec: float | None,
+    metadata: dict[str, str],
+    thumbnail_file: Path | None,
+    cancel_event: threading.Event,
+    on_tick: Callable[[float, str, float | None], None],
+) -> None:
+    """Run FFmpeg directly with -progress pipe:1 to stream live percentage, speed, and instant cancel."""
+    cmd: list[str] = [
+        ffmpeg_path,
+        "-y",
+        "-hide_banner",
+        "-loglevel", "error",
+        "-progress", "pipe:1",
+        "-nostats",
+        "-i", str(input_file),
+    ]
+
+    if thumbnail_file and thumbnail_file.is_file():
+        cmd.extend([
+            "-i", str(thumbnail_file),
+            "-map", "0:a:0",
+            "-map", "1:v:0",
+            "-c:v", "mjpeg",
+            "-disposition:v:0", "attached_pic",
+        ])
+    else:
+        cmd.extend(["-vn", "-sn", "-dn"])
+
+    cmd.extend([
+        "-threads", "0",
+        "-codec:a", "libmp3lame",
+        *_mp3_quality_args(quality),
+    ])
+
+    if metadata:
+        cmd.extend(["-id3v2_version", "3"])
+        for key, value in metadata.items():
+            if value:
+                cmd.extend(["-metadata", f"{key}={value}"])
+
+    cmd.append(str(output_file))
+
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    conv_start = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        creationflags=creationflags,
+    )
+
+    last_emit = 0.0
+    cur_sec = 0.0
+    cur_speed: float | None = None
+
+    def stop_proc() -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    try:
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if cancel_event.is_set():
+                stop_proc()
+                raise DownloadCancelled("Download cancelado pelo usuário.")
+
+            line = line.strip()
+            if not line or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            if k in ("out_time_us", "out_time_ms"):
+                parsed = _parse_out_time_us(v)
+                if parsed is not None:
+                    cur_sec = parsed
+            elif k == "speed":
+                cur_speed = _parse_ffmpeg_speed(v)
+            elif k == "progress":
+                now = time.perf_counter()
+                if (now - last_emit) >= 0.25 or v == "end":
+                    last_emit = now
+                    elapsed = now - conv_start
+                    parts = ["Convertendo para MP3"]
+                    eta: float | None = None
+                    if duration_sec and duration_sec > 0:
+                        frac = max(0.0, min(1.0, cur_sec / duration_sec))
+                        pct = 30.0 + (frac * 66.0)  # 30% -> 96% (conversion is the longest phase)
+                        parts.append(f"{frac * 100:.0f}%")
+                        if cur_speed and cur_speed > 0 and cur_sec < duration_sec:
+                            eta = (duration_sec - cur_sec) / cur_speed
+                    else:
+                        pct = 60.0
+                        parts.append(format_duration(cur_sec))
+
+                    if cur_speed:
+                        parts.append(f"{cur_speed:.1f}x")
+                    if eta is not None and eta > 0:
+                        parts.append(f"ETA {format_duration(eta)}")
+                    else:
+                        parts.append(f"decorrido {format_duration(elapsed)}")
+
+                    on_tick(pct, " · ".join(parts), eta)
+
+        rc = proc.wait()
+        if cancel_event.is_set():
+            raise DownloadCancelled("Download cancelado pelo usuário.")
+        if rc != 0:
+            err = (proc.stderr.read() if proc.stderr else "").strip()
+            raise RuntimeError(err[-300:] or f"FFmpeg falhou (código {rc}).")
+    except DownloadCancelled:
+        stop_proc()
+        raise
+    except Exception:
+        stop_proc()
+        raise
+
+
 def download_audio(
     *,
     job_id: str,
@@ -128,14 +275,18 @@ def download_audio(
     node_path: str,
     quality: str | None = None,
     title_hint: str = "",
+    subfolder: str = "",
+    file_prefix: str = "",
     cancel_event: threading.Event | None = None,
     conversion_semaphore: threading.Semaphore | None = None,
     on_progress: Callable[[ProgressUpdate], None] | None = None,
 ) -> DownloadResult:
-    """Download audio stream and optionally convert it to MP3 with real cancellation."""
+    """Download audio stream and optionally convert it to MP3 with real-time progress and cancellation."""
     started = time.perf_counter()
     selected_quality = quality or cfg.default_quality
     dest_dir = Path(cfg.output_dir)
+    if subfolder:
+        dest_dir = dest_dir / sanitize_filename(subfolder, max_len=120)
     temp_root = Path(cfg.temp_dir)
     work_dir = temp_root / f"job_{job_id}_{uuid.uuid4().hex[:6]}"
     cancel = cancel_event or threading.Event()
@@ -195,8 +346,7 @@ def download_audio(
             downloaded = d.get("downloaded_bytes") or 0
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             frac = (downloaded / total) if total > 0 else 0.0
-            # Map download progress to 5% .. 78%
-            pct = 5.0 + (frac * 73.0)
+            pct = 5.0 + (frac * 25.0)  # 5% -> 30% (download is usually fast)
             emit(
                 "downloading",
                 "Baixando áudio...",
@@ -207,23 +357,7 @@ def download_audio(
                 total_bytes=total or None,
             )
         elif status == "finished":
-            emit("converting", "Áudio baixado, preparando conversão...", 79.0)
-
-    def postprocessor_hook(d: dict[str, Any]) -> None:
-        check_cancelled()
-        status = d.get("status")
-        pp_name = (d.get("postprocessor") or "").lower()
-        if status == "started":
-            if "extractaudio" in pp_name:
-                emit("converting", "Convertendo para MP3...", 82.0)
-            elif "metadata" in pp_name:
-                emit("converting", "Gravando tags ID3...", 92.0)
-            elif "thumbnail" in pp_name:
-                emit("converting", "Incorporando capa...", 94.0)
-        elif status == "processing":
-            emit("converting", "Convertendo para MP3...", 88.0)
-        elif status == "finished":
-            emit("finalizing", "Finalizando arquivo...", 96.0)
+            emit("converting", "Áudio baixado, preparando conversão...", 30.0)
 
     class _Logger:
         def debug(self, msg: str) -> None:
@@ -236,11 +370,6 @@ def download_audio(
         def error(self, msg: str) -> None:
             if msg:
                 log.warning("[%s] yt-dlp err: %s", job_id, msg)
-
-    ffmpeg_args = ["-threads", "0", "-vn", "-sn", "-dn"]
-    if selected_quality != "original":
-        _, q_args = _mp3_quality_args(selected_quality)
-        ffmpeg_args.extend(q_args)
 
     js_runtimes = {"node": {"path": node_path}} if node_path else {"node": {}}
 
@@ -259,10 +388,7 @@ def download_audio(
         "socket_timeout": 25,
         "js_runtimes": js_runtimes,
         "progress_hooks": [progress_hook],
-        "postprocessor_hooks": [postprocessor_hook],
-        "postprocessors": _build_postprocessors(cfg, selected_quality),
         "writethumbnail": bool(cfg.embed_thumbnail and selected_quality != "original"),
-        "postprocessor_args": {"ffmpeg": ffmpeg_args},
         "logger": _Logger(),
     }
     if ffmpeg_path:
@@ -274,48 +400,58 @@ def download_audio(
         log.info("[%s] Starting download url=%s quality=%s", job_id, url, selected_quality)
         final_title = title_hint or "Áudio do YouTube"
 
-        if conversion_semaphore is not None and selected_quality != "original":
-            # Single YouTube extraction: download audio first without holding CPU semaphore
-            dl_opts = dict(ydl_opts)
-            dl_opts["postprocessors"] = []
-            dl_opts["writethumbnail"] = bool(cfg.embed_thumbnail)
-            with yt_dlp.YoutubeDL(dl_opts) as dl_ydl:
-                info = dl_ydl.extract_info(url, download=True)
-                if info:
-                    final_title = info.get("title") or final_title
-            check_cancelled()
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True) or {}
+        final_title = info.get("title") or final_title
+        duration_sec = float(info["duration"]) if info.get("duration") else None
 
-            # Find downloaded raw audio file inside isolated work_dir
-            downloaded_file = _find_final_file(work_dir, "original")
-            if not downloaded_file:
-                raise RuntimeError("Não foi possível localizar o áudio baixado.")
+        check_cancelled()
+        downloaded_file = _find_final_file(work_dir, "original")
+        if not downloaded_file:
+            raise RuntimeError("Não foi possível localizar o áudio baixado.")
 
-            emit("converting", "Aguardando fila de conversão...", 79.0)
-            while not conversion_semaphore.acquire(timeout=0.25):
-                check_cancelled()
-            sem_acquired = True
-
-            emit("converting", "Convertendo para MP3...", 82.0)
-            pp_info = dict(info or {})
-            pp_info["filepath"] = str(downloaded_file)
-            pp_info["_filename"] = str(downloaded_file)
-            pp_info["ext"] = downloaded_file.suffix.lstrip(".")
-            with yt_dlp.YoutubeDL(ydl_opts) as pp_ydl:
-                pp_ydl.post_process(str(downloaded_file), pp_info)
+        if selected_quality == "original":
+            produced = downloaded_file
         else:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                if info:
-                    final_title = info.get("title") or final_title
+            if conversion_semaphore is not None:
+                emit("converting", "Aguardando fila de conversão...", 30.0)
+                while not conversion_semaphore.acquire(timeout=0.25):
+                    check_cancelled()
+                sem_acquired = True
+
+            output_mp3 = downloaded_file.with_suffix(".mp3")
+            metadata: dict[str, str] = {}
+            if cfg.embed_metadata:
+                metadata["title"] = final_title
+                artist = info.get("artist") or info.get("uploader") or info.get("channel") or ""
+                if artist:
+                    metadata["artist"] = artist
+                if info.get("album"):
+                    metadata["album"] = str(info["album"])
+
+            thumb_file = _find_thumbnail_file(work_dir) if cfg.embed_thumbnail else None
+
+            _convert_to_mp3_live(
+                ffmpeg_path=ffmpeg_path,
+                input_file=downloaded_file,
+                output_file=output_mp3,
+                quality=selected_quality,
+                duration_sec=duration_sec,
+                metadata=metadata,
+                thumbnail_file=thumb_file,
+                cancel_event=cancel,
+                on_tick=lambda pct, label, eta: emit(
+                    "converting", label, pct, eta_seconds=eta
+                ),
+            )
+            produced = output_mp3
 
         check_cancelled()
         emit("finalizing", "Movendo arquivo para a pasta de destino...", 97.0)
-        produced = _find_final_file(work_dir, selected_quality)
-        if not produced:
+        if not produced.exists():
             raise RuntimeError("Não foi possível localizar o arquivo de áudio gerado.")
 
-        # Guarantee clean Windows filename
-        safe_stem = sanitize_filename(produced.stem)
+        safe_stem = sanitize_filename(f"{file_prefix}{produced.stem}")
         if safe_stem != produced.stem:
             renamed = produced.with_name(f"{safe_stem}{produced.suffix}")
             produced.rename(renamed)

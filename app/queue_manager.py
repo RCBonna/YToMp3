@@ -7,7 +7,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Callable
+from typing import Any, Callable
 
 from .config import AppConfig
 from .deps import DependencyStatus
@@ -32,8 +32,29 @@ class QueueJob:
     output_path: str = ""
     size_bytes: int = 0
     error_message: str = ""
+    subfolder: str = ""
+    file_prefix: str = ""
+    run_token: int = 0
     created_at: str = field(default_factory=lambda: datetime.now().strftime("%d/%m/%Y %H:%M"))
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+
+
+ACTIVE_STATES = ("queued", "analyzing", "downloading", "converting", "finalizing")
+FINAL_STATES = ("done", "error", "cancelled")
+INTERRUPTED = "interrupted"
+
+_STATE_LABELS = {
+    "done": "Concluído",
+    "error": "Erro",
+    "cancelled": "Cancelado",
+    INTERRUPTED: "Interrompido (o app foi fechado)",
+}
+
+# Fields persisted to queue.json
+_PERSIST_FIELDS = (
+    "job_id", "url", "title", "quality", "channel", "duration", "status",
+    "output_path", "size_bytes", "error_message", "created_at", "subfolder", "file_prefix",
+)
 
 
 class QueueManager:
@@ -76,6 +97,8 @@ class QueueManager:
         quality: str | None = None,
         channel: str = "",
         duration: int | None = None,
+        subfolder: str = "",
+        file_prefix: str = "",
     ) -> QueueJob:
         cfg = self._get_config()
         job = QueueJob(
@@ -85,21 +108,113 @@ class QueueManager:
             quality=quality or cfg.default_quality,
             channel=channel,
             duration=duration,
+            subfolder=subfolder,
+            file_prefix=file_prefix,
         )
         with self._lock:
             self._jobs[job.job_id] = job
             self._order.insert(0, job.job_id)
 
         self._on_event("added", job)
-        self._executor.submit(self._run_job, job)
+        self._submit(job)
         return job
+
+    def _submit(self, job: QueueJob) -> None:
+        # run_token prevents a stale executor task from running a job that was resumed
+        job.run_token += 1
+        self._executor.submit(self._run_job, job, job.run_token)
+
+    # ------------------------------------------------------------ persistence
+    def to_records(self) -> list[dict[str, Any]]:
+        """Serialize the queue. Unfinished jobs are saved as 'interrupted'."""
+        records: list[dict[str, Any]] = []
+        for job in self.list_jobs():
+            rec = {f: getattr(job, f) for f in _PERSIST_FIELDS}
+            if job.status in ACTIVE_STATES:
+                rec["status"] = INTERRUPTED
+            records.append(rec)
+        return records
+
+    def restore(self, records: list[dict[str, Any]]) -> int:
+        """Load saved jobs without starting them. Returns how many are interrupted."""
+        interrupted = 0
+        with self._lock:
+            for rec in records:
+                if not isinstance(rec, dict) or not rec.get("url"):
+                    continue
+                status = rec.get("status") or INTERRUPTED
+                if status not in FINAL_STATES:
+                    status = INTERRUPTED
+                job_id = str(rec.get("job_id") or "") or uuid.uuid4().hex[:8]
+                if job_id in self._jobs:
+                    job_id = uuid.uuid4().hex[:8]
+                try:
+                    duration = int(rec["duration"]) if rec.get("duration") is not None else None
+                except (TypeError, ValueError):
+                    duration = None
+                job = QueueJob(
+                    job_id=job_id,
+                    url=str(rec["url"]),
+                    title=str(rec.get("title") or rec["url"]),
+                    quality=str(rec.get("quality") or "medium"),
+                    channel=str(rec.get("channel") or ""),
+                    duration=duration,
+                    status=status,
+                    stage_label=_STATE_LABELS.get(status, ""),
+                    percent=100.0 if status == "done" else 0.0,
+                    output_path=str(rec.get("output_path") or ""),
+                    size_bytes=int(rec.get("size_bytes") or 0),
+                    error_message=str(rec.get("error_message") or ""),
+                    created_at=str(rec.get("created_at") or ""),
+                    subfolder=str(rec.get("subfolder") or ""),
+                    file_prefix=str(rec.get("file_prefix") or ""),
+                )
+                self._jobs[job.job_id] = job
+                self._order.append(job.job_id)
+                if status == INTERRUPTED:
+                    interrupted += 1
+        return interrupted
+
+    def resume(self, job_id: str) -> None:
+        """Restart an interrupted, failed, or cancelled job in place (same row)."""
+        job = self.get_job(job_id)
+        if not job or job.status not in FINAL_STATES + (INTERRUPTED,) or job.status == "done":
+            return
+        job.cancel_event = threading.Event()
+        job.status = "queued"
+        job.stage_label = "Aguardando..."
+        job.percent = 0.0
+        job.speed_bps = None
+        job.eta_seconds = None
+        job.error_message = ""
+        self._on_event("updated", job)
+        self._submit(job)
+
+    def resume_interrupted(self) -> int:
+        jobs = [j for j in self.list_jobs() if j.status == INTERRUPTED]
+        # Oldest first so they run in the original order
+        for job in reversed(jobs):
+            self.resume(job.job_id)
+        return len(jobs)
+
+    def remove(self, job_id: str) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            if not job or job.status in ACTIVE_STATES:
+                return
+            self._jobs.pop(job_id, None)
+            self._order = [j for j in self._order if j != job_id]
+        self._on_event("cleared", QueueJob(job_id="", url="", title="", quality="medium"))
+
+    def active_count(self) -> int:
+        return sum(1 for j in self.list_jobs() if j.status in ACTIVE_STATES)
 
     def cancel(self, job_id: str) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
         if not job:
             return
-        if job.status in ("done", "error", "cancelled"):
+        if job.status in FINAL_STATES + (INTERRUPTED,):
             return
         job.cancel_event.set()
         if job.status == "queued":
@@ -113,22 +228,15 @@ class QueueManager:
             self.cancel(job.job_id)
 
     def retry(self, job_id: str) -> QueueJob | None:
-        job = self.get_job(job_id)
-        if not job:
-            return None
-        return self.enqueue(
-            job.url,
-            title=job.title,
-            quality=job.quality,
-            channel=job.channel,
-            duration=job.duration,
-        )
+        self.resume(job_id)
+        return self.get_job(job_id)
 
     def clear_finished(self) -> None:
+        """Remove done/error/cancelled items. Active and interrupted items stay."""
         with self._lock:
             keep = [
                 jid for jid in self._order
-                if self._jobs[jid].status in ("queued", "analyzing", "downloading", "converting", "finalizing")
+                if self._jobs[jid].status in ACTIVE_STATES + (INTERRUPTED,)
             ]
             removed = set(self._order) - set(keep)
             for jid in removed:
@@ -138,7 +246,9 @@ class QueueManager:
             dummy = QueueJob(job_id="", url="", title="", quality="medium")
             self._on_event("cleared", dummy)
 
-    def _run_job(self, job: QueueJob) -> None:
+    def _run_job(self, job: QueueJob, token: int = 0) -> None:
+        if token and token != job.run_token:
+            return  # superseded by a later resume()
         if job.cancel_event.is_set() or self._shutdown:
             job.status = "cancelled"
             job.stage_label = "Cancelado"
@@ -168,6 +278,8 @@ class QueueManager:
             node_path=deps.node_path,
             quality=job.quality,
             title_hint=job.title,
+            subfolder=job.subfolder,
+            file_prefix=job.file_prefix,
             cancel_event=job.cancel_event,
             conversion_semaphore=self._conv_semaphore,
             on_progress=on_progress,

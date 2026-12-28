@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import queue
 import threading
+import time
 import urllib.request
 from pathlib import Path
 from tkinter import messagebox
@@ -21,12 +22,15 @@ from ..config import (
     clear_history,
     load_config,
     load_history,
+    load_queue,
     save_config,
+    save_queue,
 )
 from ..deps import DependencyStatus, check_dependencies
 from ..logger import get_logger
+from ..player import AudioPlayer, find_sibling_tool
 from ..probe import QUALITY_LABELS, ProbeResult, probe_url
-from ..queue_manager import QueueJob, QueueManager
+from ..queue_manager import ACTIVE_STATES, INTERRUPTED, QueueJob, QueueManager
 from ..utils import (
     format_bytes,
     format_duration,
@@ -59,7 +63,7 @@ class MainWindow(ctk.CTk):
         ctk.set_appearance_mode(self._config.theme)
         ctk.set_default_color_theme("blue")
 
-        self.title(f"{__app_name__} — Extrator de Áudio YouTube")
+        self.title(f"{__app_name__} v{__version__} — Extrator de Áudio YouTube")
         self.geometry("900x700")
         self.minsize(740, 560)
         self.configure(fg_color=COLORS["bg"])
@@ -72,6 +76,10 @@ class MainWindow(ctk.CTk):
                 pass
 
         self._deps: DependencyStatus = check_dependencies(self._config)
+        self._player = AudioPlayer(
+            ffplay_path=find_sibling_tool(self._deps.ffmpeg_path, "ffplay"),
+            ffprobe_path=find_sibling_tool(self._deps.ffmpeg_path, "ffprobe"),
+        )
         self._ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self._queue_mgr = QueueManager(
             get_config=lambda: self._config,
@@ -85,15 +93,22 @@ class MainWindow(ctk.CTk):
         self._history: list[dict[str, Any]] = load_history()
         self._last_clipboard_seen = ""
         self._probing = False
+        self._probe_seq = 0
+        self._probe_timeout_id: str | None = None
+        self._queue_dirty = False
+        self._last_queue_save = 0.0
+        self._closing = False
 
         self._quality_key_by_label = {v: k for k, v in QUALITY_LABELS.items()}
 
         self._build_ui()
         self._refresh_deps_banner()
         self._render_history()
+        self._restore_saved_queue()
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.bind("<Escape>", lambda _e: self._clear_input_focus())
+        self.bind("<Control-q>", lambda _e: self._on_close())
 
         # Poll worker events cleanly on the UI thread
         self.after(80, self._drain_ui_queue)
@@ -111,9 +126,17 @@ class MainWindow(ctk.CTk):
 
         title_col = ctk.CTkFrame(header, fg_color="transparent")
         title_col.pack(side="left")
+        title_row = ctk.CTkFrame(title_col, fg_color="transparent")
+        title_row.pack(anchor="w")
         ctk.CTkLabel(
-            title_col, text=__app_name__, font=FONT_BRAND, text_color=COLORS["text"]
-        ).pack(anchor="w")
+            title_row, text=__app_name__, font=FONT_BRAND, text_color=COLORS["text"]
+        ).pack(side="left")
+        ctk.CTkLabel(
+            title_row,
+            text=f"Versão {__version__}",
+            font=FONT_META,
+            text_color=COLORS["text_muted"],
+        ).pack(side="left", padx=(12, 0), pady=(6, 0))
         self._dest_label = ctk.CTkLabel(
             title_col,
             text=f"Destino: {self._config.output_dir}",
@@ -148,6 +171,20 @@ class MainWindow(ctk.CTk):
             width=118,
             height=34,
         ).pack(side="left")
+
+        ctk.CTkButton(
+            header_actions,
+            text="Sair",
+            command=self._on_close,
+            font=FONT_META_BOLD,
+            fg_color="transparent",
+            border_width=1,
+            border_color=COLORS["error"],
+            hover_color=COLORS["neutral_btn_hover"],
+            text_color=COLORS["error"],
+            width=72,
+            height=34,
+        ).pack(side="left", padx=(8, 0))
 
         # Dependency warning bar (only visible if FFmpeg/yt-dlp missing)
         self._deps_banner = ctk.CTkFrame(
@@ -304,6 +341,81 @@ class MainWindow(ctk.CTk):
         self._history_list = ctk.CTkScrollableFrame(self._tab_history, fg_color="transparent")
         self._history_list.pack(fill="both", expand=True, padx=4, pady=(0, 4))
 
+        # Compact single-track audio player bar (visible only when a track is loaded)
+        self._player_bar = ctk.CTkFrame(
+            root,
+            fg_color=COLORS["surface"],
+            border_width=1,
+            border_color=COLORS["border"],
+            corner_radius=12,
+        )
+        self._build_player_bar(self._player_bar)
+
+    def _build_player_bar(self, bar: ctk.CTkFrame) -> None:
+        top = ctk.CTkFrame(bar, fg_color="transparent")
+        top.pack(fill="x", padx=14, pady=(10, 4))
+
+        self._player_title = ctk.CTkLabel(
+            top,
+            text="",
+            font=FONT_BODY_BOLD,
+            text_color=COLORS["text"],
+            anchor="w",
+        )
+        self._player_title.pack(side="left", fill="x", expand=True)
+
+        self._player_time = ctk.CTkLabel(
+            top,
+            text="0:00 / --:--",
+            font=FONT_META,
+            text_color=COLORS["text_muted"],
+            anchor="e",
+        )
+        self._player_time.pack(side="right", padx=(12, 0))
+
+        bottom = ctk.CTkFrame(bar, fg_color="transparent")
+        bottom.pack(fill="x", padx=14, pady=(0, 10))
+
+        self._player_pause_btn = ctk.CTkButton(
+            bottom,
+            text="Pausar",
+            command=self._toggle_pause,
+            font=FONT_META_BOLD,
+            fg_color=COLORS["accent"],
+            hover_color=COLORS["accent_hover"],
+            text_color="#FFFFFF",
+            width=82,
+            height=28,
+        )
+        self._player_pause_btn.pack(side="left", padx=(0, 6))
+
+        ctk.CTkButton(
+            bottom,
+            text="Parar",
+            command=self._stop_playback,
+            font=FONT_META,
+            fg_color=COLORS["neutral_btn"],
+            hover_color=COLORS["neutral_btn_hover"],
+            text_color=COLORS["text"],
+            width=66,
+            height=28,
+        ).pack(side="left", padx=(0, 12))
+
+        self._player_slider = ctk.CTkSlider(
+            bottom,
+            from_=0.0,
+            to=1.0,
+            command=self._on_player_seek,
+            progress_color=COLORS["accent"],
+            button_color=COLORS["accent"],
+            button_hover_color=COLORS["accent_hover"],
+            fg_color=COLORS["border"],
+            height=16,
+        )
+        self._player_slider.set(0.0)
+        self._player_slider.pack(side="left", fill="x", expand=True)
+        self._player_seeking = False
+
     def _build_preview_contents(self, card: ctk.CTkFrame) -> None:
         inner = ctk.CTkFrame(card, fg_color="transparent")
         inner.pack(fill="x", padx=14, pady=14)
@@ -373,6 +485,8 @@ class MainWindow(ctk.CTk):
             selected_hover_color=COLORS["accent_hover"],
             unselected_color=COLORS["surface_alt"],
             height=34,
+            width=260,
+            dynamic_resizing=False,
         )
 
         self._download_btn = ctk.CTkButton(
@@ -457,16 +571,41 @@ class MainWindow(ctk.CTk):
             return
 
         self._probing = True
+        self._probe_seq += 1
+        seq = self._probe_seq
         self._probe_btn.configure(state="disabled", text="Analisando...")
         self._set_status("Verificando disponibilidade e metadados no YouTube...")
+
+        if self._probe_timeout_id is not None:
+            try:
+                self.after_cancel(self._probe_timeout_id)
+            except Exception:
+                pass
+        self._probe_timeout_id = self.after(45000, lambda s=seq: self._on_probe_timeout(s))
 
         node_path = self._deps.node_path
 
         def worker() -> None:
-            res = probe_url(url, allow_playlist=allow_playlist, node_path=node_path)
-            self._ui_queue.put(("probe_done", res))
+            try:
+                res = probe_url(url, allow_playlist=allow_playlist, node_path=node_path)
+            except Exception as exc:
+                log.exception("Unexpected error during probe")
+                res = ProbeResult(
+                    ok=False,
+                    url=url,
+                    error_message=f"Erro ao analisar link: {exc}",
+                )
+            self._ui_queue.put(("probe_done", (seq, res)))
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _on_probe_timeout(self, seq: int) -> None:
+        if not self._probing or seq != self._probe_seq:
+            return
+        self._probing = False
+        self._probe_timeout_id = None
+        self._probe_btn.configure(state="normal", text="Analisar")
+        self._set_status("A análise demorou mais de 45s e foi liberada. Tente novamente.", is_error=True)
 
     def _on_playlist_mode_change(self, value: str) -> None:
         if not self._current_probe:
@@ -475,7 +614,16 @@ class MainWindow(ctk.CTk):
         if want_playlist != self._current_probe.is_playlist:
             self._start_probe(allow_playlist=want_playlist)
 
-    def _on_probe_done(self, res: ProbeResult) -> None:
+    def _on_probe_done(self, payload: tuple[int, ProbeResult]) -> None:
+        seq, res = payload
+        if seq != self._probe_seq:
+            return
+        if self._probe_timeout_id is not None:
+            try:
+                self.after_cancel(self._probe_timeout_id)
+            except Exception:
+                pass
+            self._probe_timeout_id = None
         self._probing = False
         self._probe_btn.configure(state="normal", text="Analisar")
 
@@ -514,8 +662,10 @@ class MainWindow(ctk.CTk):
         self._update_estimate_text()
         self._preview_card.pack(fill="x", pady=(0, 12), before=self._tabs)
 
-        # Load thumbnail asynchronously
-        self._thumb_label.configure(image=None, text="Sem capa" if not res.thumbnail_url else "...")
+        # Load thumbnail asynchronously (keep previous image until the new one is ready)
+        if not res.thumbnail_url:
+            self._show_thumbnail(Image.new("RGB", (168, 94), (40, 44, 52)))
+            self._thumb_label.configure(text="Sem capa")
         if res.thumbnail_url:
             threading.Thread(target=self._fetch_thumb, args=(res.thumbnail_url,), daemon=True).start()
 
@@ -528,7 +678,7 @@ class MainWindow(ctk.CTk):
             img.thumbnail((168, 94), Image.Resampling.LANCZOS)
             self._ui_queue.put(("thumb_ready", img))
         except Exception:
-            pass
+            self._ui_queue.put(("thumb_failed", None))
 
     def _update_estimate_text(self) -> None:
         res = self._current_probe
@@ -560,13 +710,19 @@ class MainWindow(ctk.CTk):
             return
 
         if res.is_playlist and res.playlist_items:
+            total = len(res.playlist_items)
+            digits = max(2, len(str(total)))
+            subfolder = res.title if self._config.playlist_subfolder else ""
             for item in res.playlist_items:
+                prefix = f"{item.index:0{digits}d} - " if self._config.playlist_numbering and item.index else ""
                 self._queue_mgr.enqueue(
                     item.url,
                     title=item.title,
                     quality=q_key,
                     channel=item.channel,
                     duration=item.duration,
+                    subfolder=subfolder,
+                    file_prefix=prefix,
                 )
         else:
             self._queue_mgr.enqueue(
@@ -585,31 +741,62 @@ class MainWindow(ctk.CTk):
         self._ui_queue.put((f"job_{event}", job))
 
     def _drain_ui_queue(self) -> None:
+        """Process worker events on the UI thread. Never lets one bad event stop the loop."""
         try:
-            while True:
-                kind, payload = self._ui_queue.get_nowait()
-                if kind == "probe_done":
-                    self._on_probe_done(payload)
-                elif kind == "thumb_ready":
-                    self._thumb_ctk = ctk.CTkImage(light_image=payload, dark_image=payload, size=payload.size)
-                    self._thumb_label.configure(image=self._thumb_ctk, text="")
-                elif kind == "job_added":
-                    self._upsert_job_row(payload)
-                elif kind == "job_updated":
-                    self._upsert_job_row(payload)
-                elif kind == "job_finished":
-                    self._upsert_job_row(payload)
-                    self._record_history(payload)
-                    if self._config.toast_notifications:
-                        send_windows_toast("YToMp3 — Concluído", payload.title[:90])
-                elif kind == "job_failed":
-                    self._upsert_job_row(payload)
-                elif kind == "job_cleared":
-                    self._rebuild_queue_list()
-        except queue.Empty:
-            pass
-        self._update_queue_summary()
-        self.after(80, self._drain_ui_queue)
+            for _ in range(200):
+                try:
+                    kind, payload = self._ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    self._handle_ui_event(kind, payload)
+                except Exception:
+                    log.exception("UI event handler failed (kind=%s)", kind)
+            try:
+                self._update_queue_summary()
+            except Exception:
+                log.exception("Queue summary update failed")
+            try:
+                self._update_player_bar()
+            except Exception:
+                log.exception("Player bar update failed")
+            if self._queue_dirty and not self._closing and (time.monotonic() - self._last_queue_save) >= 1.5:
+                self._save_queue_now()
+        finally:
+            # Always reschedule, otherwise the whole screen freezes silently
+            self.after(80, self._drain_ui_queue)
+
+    def _handle_ui_event(self, kind: str, payload: Any) -> None:
+        if kind.startswith("job_"):
+            self._queue_dirty = True
+        if kind == "probe_done":
+            self._on_probe_done(payload)
+        elif kind == "thumb_ready":
+            self._show_thumbnail(payload)
+        elif kind == "thumb_failed":
+            self._show_thumbnail(Image.new("RGB", (168, 94), (40, 44, 52)))
+            self._thumb_label.configure(text="Sem capa")
+        elif kind in ("job_added", "job_updated", "job_failed"):
+            self._upsert_job_row(payload)
+        elif kind == "job_finished":
+            self._upsert_job_row(payload)
+            self._record_history(payload)
+            if self._config.toast_notifications:
+                send_windows_toast("YToMp3 — Concluído", payload.title[:90])
+        elif kind == "job_cleared":
+            self._rebuild_queue_list()
+
+    def _show_thumbnail(self, img: Image.Image) -> None:
+        # Set the new image on the label BEFORE dropping the old reference.
+        # Dropping the old CTkImage first deletes its Tk photo while the label still
+        # points to it -> TclError 'image "pyimageN" doesn't exist'.
+        new_img = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
+        self._thumb_label.configure(image=new_img, text="")
+        self._thumb_ctk = new_img
+
+    def report_callback_exception(self, exc: type, val: BaseException, tb: Any) -> None:  # type: ignore[override]
+        """Log Tk callback errors (pythonw has no console, so they were invisible)."""
+        log.error("Tk callback exception", exc_info=(exc, val, tb))
 
     def _rebuild_queue_list(self) -> None:
         for widgets in self._job_widgets.values():
@@ -708,6 +895,8 @@ class MainWindow(ctk.CTk):
             parts.append(format_bytes(job.size_bytes))
         elif job.status == "error" and job.error_message:
             parts = [job.error_message]
+        elif job.status == INTERRUPTED:
+            parts = ["Interrompido (o app foi fechado). Clique em Retomar para baixar de novo."]
 
         stage_color = COLORS["text_muted"]
         bar_color = COLORS["accent"]
@@ -718,6 +907,9 @@ class MainWindow(ctk.CTk):
             stage_color = COLORS["error"]
             bar_color = COLORS["error"]
         elif job.status == "cancelled":
+            bar_color = COLORS["text_muted"]
+        elif job.status == INTERRUPTED:
+            stage_color = COLORS["warning"]
             bar_color = COLORS["text_muted"]
 
         w["stage"].configure(text=" · ".join(parts), text_color=stage_color)
@@ -749,7 +941,7 @@ class MainWindow(ctk.CTk):
                 ctk.CTkButton(
                     w["btn_box"],
                     text="Reproduzir",
-                    command=lambda p=job.output_path: play_file_default(Path(p)),
+                    command=lambda p=job.output_path, t=job.title: self._play_track(p, t),
                     font=FONT_META,
                     fg_color=COLORS["neutral_btn"],
                     hover_color=COLORS["neutral_btn_hover"],
@@ -768,16 +960,27 @@ class MainWindow(ctk.CTk):
                     width=84,
                     height=26,
                 ).pack(side="left")
-            elif cat in ("error", "cancelled"):
+            elif cat in ("error", "cancelled", INTERRUPTED):
                 ctk.CTkButton(
                     w["btn_box"],
-                    text="Tentar novamente",
-                    command=lambda jid=job.job_id: self._queue_mgr.retry(jid),
+                    text="Retomar" if cat == INTERRUPTED else "Tentar novamente",
+                    command=lambda jid=job.job_id: self._queue_mgr.resume(jid),
                     font=FONT_META,
                     fg_color=COLORS["neutral_btn"],
                     hover_color=COLORS["neutral_btn_hover"],
                     text_color=COLORS["text"],
                     width=118,
+                    height=26,
+                ).pack(side="left", padx=(0, 6))
+                ctk.CTkButton(
+                    w["btn_box"],
+                    text="Remover",
+                    command=lambda jid=job.job_id: self._queue_mgr.remove(jid),
+                    font=FONT_META,
+                    fg_color=COLORS["neutral_btn"],
+                    hover_color=COLORS["neutral_btn_hover"],
+                    text_color=COLORS["text"],
+                    width=76,
                     height=26,
                 ).pack(side="left")
 
@@ -786,11 +989,45 @@ class MainWindow(ctk.CTk):
         if not jobs:
             self._queue_summary.configure(text="Nenhum item na fila")
             return
-        active = sum(
-            1 for j in jobs if j.status in ("queued", "analyzing", "downloading", "converting", "finalizing")
-        )
+        active = sum(1 for j in jobs if j.status in ACTIVE_STATES)
         done = sum(1 for j in jobs if j.status == "done")
-        self._queue_summary.configure(text=f"{len(jobs)} itens · {active} em andamento · {done} concluídos")
+        interrupted = sum(1 for j in jobs if j.status == INTERRUPTED)
+        text = f"{len(jobs)} itens · {active} em andamento · {done} concluídos"
+        if interrupted:
+            text += f" · {interrupted} interrompidos"
+        self._queue_summary.configure(text=text)
+
+    # ------------------------------------------------------- queue persistence
+    def _save_queue_now(self) -> None:
+        try:
+            save_queue(self._queue_mgr.to_records())
+            self._queue_dirty = False
+            self._last_queue_save = time.monotonic()
+        except Exception:
+            log.exception("Failed to save queue.json")
+
+    def _restore_saved_queue(self) -> None:
+        records = load_queue()
+        if not records:
+            return
+        interrupted = self._queue_mgr.restore(records)
+        self._rebuild_queue_list()
+        self._update_queue_summary()
+        log.info("Restored %d queue items (%d interrupted)", len(records), interrupted)
+        if interrupted:
+            self.after(600, lambda n=interrupted: self._ask_resume(n))
+
+    def _ask_resume(self, count: int) -> None:
+        if messagebox.askyesno(
+            "Retomar downloads",
+            f"{count} item(ns) não terminaram na última vez que o app foi fechado.\n\n"
+            "Deseja retomar agora?\n(Você também pode retomar depois pelo botão Retomar de cada item.)",
+            parent=self,
+        ):
+            self._queue_mgr.resume_interrupted()
+            self._set_status(f"Retomando {count} item(ns) da sessão anterior.")
+        else:
+            self._set_status(f"{count} item(ns) interrompidos aguardando na fila.")
 
     # ------------------------------------------------------------ history UI
     def _record_history(self, job: QueueJob) -> None:
@@ -857,7 +1094,7 @@ class MainWindow(ctk.CTk):
             ctk.CTkButton(
                 right,
                 text="Reproduzir",
-                command=lambda p=out_path: play_file_default(Path(p)),
+                command=lambda p=out_path, t=item.get("title", "Áudio"): self._play_track(p, t),
                 font=FONT_META,
                 fg_color=COLORS["neutral_btn"],
                 hover_color=COLORS["neutral_btn_hover"],
@@ -877,6 +1114,56 @@ class MainWindow(ctk.CTk):
                 height=28,
             ).pack(side="left")
 
+    # ------------------------------------------------------------ player UI
+    def _play_track(self, file_path: str, title: str = "") -> None:
+        if not file_path:
+            return
+        path = Path(file_path)
+        if not path.is_file():
+            self._set_status("Arquivo não encontrado no disco.", is_error=True)
+            return
+        if not self._player.available:
+            play_file_default(path)
+            return
+        try:
+            self._player.play(path, title=title or path.stem)
+            self._player_title.configure(text=self._player.title)
+            self._player_pause_btn.configure(text="Pausar")
+            self._player_slider.set(0.0)
+            self._player_bar.pack(fill="x", pady=(10, 0))
+        except Exception as exc:
+            log.exception("Failed to start in-app player")
+            self._set_status(f"Falha ao reproduzir: {exc}", is_error=True)
+
+    def _toggle_pause(self) -> None:
+        if not self._player.is_loaded:
+            return
+        self._player.toggle_pause()
+        self._player_pause_btn.configure(text="Continuar" if self._player.paused else "Pausar")
+
+    def _stop_playback(self) -> None:
+        self._player.stop()
+        self._player_bar.pack_forget()
+
+    def _on_player_seek(self, value: float) -> None:
+        if not self._player.is_loaded or not self._player.duration:
+            return
+        self._player.seek(value * self._player.duration)
+
+    def _update_player_bar(self) -> None:
+        if not self._player.is_loaded:
+            return
+        if self._player.finished():
+            self._stop_playback()
+            return
+        pos = self._player.position()
+        dur = self._player.duration
+        if dur and dur > 0:
+            self._player_time.configure(text=f"{format_duration(pos)} / {format_duration(dur)}")
+            self._player_slider.set(max(0.0, min(1.0, pos / dur)))
+        else:
+            self._player_time.configure(text=f"{format_duration(pos)} / --:--")
+
     # -------------------------------------------------------------- settings
     def _open_settings(self) -> None:
         SettingsDialog(self, self._config, self._deps, self._apply_settings)
@@ -885,6 +1172,8 @@ class MainWindow(ctk.CTk):
         save_config(new_cfg)
         self._config = new_cfg
         self._deps = new_deps
+        self._player.ffplay_path = find_sibling_tool(new_deps.ffmpeg_path, "ffplay")
+        self._player.ffprobe_path = find_sibling_tool(new_deps.ffmpeg_path, "ffprobe")
         ctk.set_appearance_mode(new_cfg.theme)
         self._dest_label.configure(text=f"Destino: {new_cfg.output_dir}")
         self._quality_var.set(QUALITY_LABELS.get(new_cfg.default_quality, QUALITY_LABELS["medium"]))
@@ -893,5 +1182,20 @@ class MainWindow(ctk.CTk):
         self._set_status("Configurações salvas em config.json.")
 
     def _on_close(self) -> None:
+        if self._closing:
+            return
+        active = self._queue_mgr.active_count()
+        if active and not messagebox.askyesno(
+            "Sair do YToMp3",
+            f"Há {active} item(ns) em andamento ou aguardando na fila.\n\n"
+            "Eles ficarão salvos como interrompidos e você poderá retomá-los ao abrir o app de novo.\n\n"
+            "Deseja sair?",
+            parent=self,
+        ):
+            return
+        self._closing = True
+        self._player.stop()
+        # Save BEFORE shutdown, so active items are stored as 'interrupted' (not 'cancelled')
+        self._save_queue_now()
         self._queue_mgr.shutdown()
         self.destroy()

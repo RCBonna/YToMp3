@@ -124,12 +124,16 @@ class SettingsDialog(ctk.CTkToplevel):
         self._thumb_var = ctk.BooleanVar(value=self._config.embed_thumbnail)
         self._autopaste_var = ctk.BooleanVar(value=self._config.auto_paste_clipboard)
         self._toast_var = ctk.BooleanVar(value=self._config.toast_notifications)
+        self._pl_folder_var = ctk.BooleanVar(value=self._config.playlist_subfolder)
+        self._pl_number_var = ctk.BooleanVar(value=self._config.playlist_numbering)
 
         for label, var in (
             ("Gravar metadados ID3 (título e artista)", self._meta_var),
             ("Incorporar capa do vídeo no MP3 (um pouco mais lento)", self._thumb_var),
             ("Detectar link do YouTube na área de transferência ao abrir", self._autopaste_var),
             ("Mostrar notificação do Windows ao concluir", self._toast_var),
+            ("Playlist: criar subpasta com o nome da playlist", self._pl_folder_var),
+            ("Playlist: numerar arquivos pela ordem (01 - , 02 - ...)", self._pl_number_var),
         ):
             ctk.CTkSwitch(
                 audio,
@@ -355,6 +359,8 @@ class SettingsDialog(ctk.CTkToplevel):
             http_chunk_mb=self._config.http_chunk_mb,
             auto_paste_clipboard=bool(self._autopaste_var.get()),
             toast_notifications=bool(self._toast_var.get()),
+            playlist_subfolder=bool(self._pl_folder_var.get()),
+            playlist_numbering=bool(self._pl_number_var.get()),
             theme=self._theme_key_by_label.get(self._theme_var.get(), "system"),
         ).normalized()
 

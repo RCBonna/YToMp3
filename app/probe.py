@@ -40,6 +40,7 @@ class PlaylistItem:
     title: str
     duration: int | None = None
     channel: str = ""
+    index: int = 0
 
 
 @dataclass
@@ -185,6 +186,7 @@ def probe_url(
         if info.get("_type") == "playlist" or (effective_playlist and info.get("entries")):
             entries_raw = [e for e in (info.get("entries") or []) if e]
             items: list[PlaylistItem] = []
+            first_thumb = ""
             for e in entries_raw:
                 entry_url = e.get("url") or ""
                 if entry_url and not entry_url.startswith("http"):
@@ -193,12 +195,19 @@ def probe_url(
                     entry_url = f"https://www.youtube.com/watch?v={e['id']}"
                 if not entry_url:
                     continue
+                if not first_thumb:
+                    thumbs = e.get("thumbnails") or []
+                    if thumbs and thumbs[-1].get("url"):
+                        first_thumb = thumbs[-1]["url"]
+                    elif e.get("id"):
+                        first_thumb = f"https://i.ytimg.com/vi/{e['id']}/hqdefault.jpg"
                 items.append(
                     PlaylistItem(
                         url=entry_url,
                         title=e.get("title") or "Vídeo sem título",
                         duration=e.get("duration"),
                         channel=e.get("channel") or e.get("uploader") or "",
+                        index=len(items) + 1,
                     )
                 )
             total_duration = sum(i.duration or 0 for i in items) or None
@@ -208,6 +217,7 @@ def probe_url(
                 title=info.get("title") or "Playlist do YouTube",
                 channel=info.get("uploader") or info.get("channel") or "",
                 duration=total_duration,
+                thumbnail_url=first_thumb,
                 is_playlist=True,
                 playlist_count=len(items),
                 has_list_param=True,

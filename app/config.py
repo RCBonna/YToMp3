@@ -12,6 +12,7 @@ from typing import Any
 APP_ROOT = Path(__file__).resolve().parent.parent
 CONFIG_PATH = APP_ROOT / "config.json"
 HISTORY_PATH = APP_ROOT / "history.json"
+QUEUE_PATH = APP_ROOT / "queue.json"
 TEMP_DOWNLOAD_DIR = APP_ROOT / ".tmp_downloads"
 LOGS_DIR = APP_ROOT / "logs"
 
@@ -44,6 +45,8 @@ class AppConfig:
     http_chunk_mb: int = 10
     auto_paste_clipboard: bool = True
     toast_notifications: bool = True
+    playlist_subfolder: bool = True
+    playlist_numbering: bool = True
     theme: str = "system"  # system | dark | light
 
     def normalized(self) -> "AppConfig":
@@ -141,3 +144,21 @@ def append_history(entry: dict[str, Any], path: Path = HISTORY_PATH) -> list[dic
 def clear_history(path: Path = HISTORY_PATH) -> None:
     """Clear saved download history."""
     _atomic_write_json(path, [])
+
+
+def load_queue(path: Path = QUEUE_PATH) -> list[dict[str, Any]]:
+    """Load the saved queue (items from the previous session)."""
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return [item for item in data if isinstance(item, dict)]
+    except Exception:
+        pass
+    return []
+
+
+def save_queue(records: list[dict[str, Any]], path: Path = QUEUE_PATH) -> None:
+    """Persist the queue atomically."""
+    _atomic_write_json(path, records)
